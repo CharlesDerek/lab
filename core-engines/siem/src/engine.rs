@@ -71,7 +71,7 @@ impl Engine {
 
     fn initialize(connection: Connection, path: Option<PathBuf>) -> LabResult<Self> {
         let version: u32 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 3 {
+        if version > 4 {
             return Err("Ledger schema is newer than this binary".into());
         }
         connection.busy_timeout(std::time::Duration::from_secs(3))?;
@@ -102,7 +102,7 @@ impl Engine {
         engine.init_retention()?;
         engine.init_gateway()?;
         engine.init_operations()?;
-        engine.connection.execute_batch("PRAGMA user_version=3")?;
+        engine.connection.execute_batch("PRAGMA user_version=4")?;
         Ok(engine)
     }
 
@@ -152,7 +152,7 @@ impl Engine {
         let mut inserted = 0;
         let mut duplicates = 0;
         for input in inputs {
-            let dedup = format!("{}:{}", input.source, input.idempotency_key);
+            let dedup = format!("{}\x1f{}", input.source, input.idempotency_key);
             let input_hash = Sha256::digest(serde_json::to_vec(input)?).to_vec();
             let previous: Option<Vec<u8>> = tx
                 .query_row(
@@ -941,6 +941,49 @@ mod tests {
         lab.detect().unwrap();
         assert_eq!(lab.findings().unwrap().len(), 3);
     }
+    #[test]
+    fn source_and_key_pairs_cannot_alias_through_colons() {
+        let mut lab = Engine::memory().unwrap();
+        let mut first = lab.normal_event(1, NOW, 1);
+        first.source = "sensor:west".into();
+        first.idempotency_key = "one".into();
+        let mut second = first.clone();
+        second.source = "sensor".into();
+        second.idempotency_key = "west:one".into();
+        assert_eq!(
+            lab.ingest(&[first.clone(), second.clone()], NOW).unwrap(),
+            2
+        );
+        assert_eq!(lab.ingest(&[first, second], NOW).unwrap(), 0);
+        assert_eq!(lab.events().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v3_keys_migrate_without_losing_replay_detection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("migration.sqlite3");
+        let mut lab = Engine::open(&path).unwrap();
+        let input = lab.normal_event(1, NOW, 1);
+        lab.ingest(std::slice::from_ref(&input), NOW).unwrap();
+        lab.connection
+            .execute(
+                "UPDATE events SET dedup=?1",
+                [format!("{}:{}", input.source, input.idempotency_key)],
+            )
+            .unwrap();
+        lab.flush(NOW).unwrap();
+        lab.connection
+            .execute_batch("PRAGMA user_version=3")
+            .unwrap();
+        drop(lab);
+        let mut lab = Engine::open(&path).unwrap();
+        assert_eq!(lab.ingest(std::slice::from_ref(&input), NOW).unwrap(), 0);
+        drop(lab);
+        let mut lab = Engine::open(&path).unwrap();
+        assert_eq!(lab.ingest(&[input], NOW).unwrap(), 0);
+        assert_eq!(lab.events().unwrap().len(), 1);
+    }
+
     #[test]
     fn duplicate_and_invalid_batches_are_atomic() {
         let mut lab = Engine::memory().unwrap();

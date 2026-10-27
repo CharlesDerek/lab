@@ -62,6 +62,7 @@ impl Engine {
              INSERT INTO runtime_counts SELECT key,value FROM main.settings WHERE key IN ('received','duplicates');
              INSERT INTO temp.labels SELECT * FROM main.labels;
              INSERT INTO temp.events SELECT * FROM main.events;
+             UPDATE temp.events SET dedup=(SELECT value FROM temp.labels WHERE id=events.source) || char(31) || substr(dedup,(SELECT length(value) FROM temp.labels WHERE id=events.source)+2) WHERE instr(dedup,char(31))=0;
              CREATE TEMP TABLE pending(event_id INTEGER PRIMARY KEY);
              INSERT INTO pending SELECT id FROM temp.events;"
         )?;
@@ -94,6 +95,20 @@ impl Engine {
                         params![key, value],
                     )?;
                 }
+                // Old archives use an ambiguous colon separator. Source identity
+                // in the signed/hashed record dictionary disambiguates its prefix.
+                let dedup = if record.dedup.contains('\x1f') {
+                    record.dedup.clone()
+                } else {
+                    let source = labels
+                        .get(&u32::from(event.source))
+                        .ok_or("Missing source label")?;
+                    let key = record
+                        .dedup
+                        .strip_prefix(&format!("{source}:"))
+                        .ok_or("Invalid legacy replay identity")?;
+                    format!("{source}\x1f{key}")
+                };
                 self.connection.execute(
                     "INSERT INTO temp.events VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![
@@ -105,7 +120,7 @@ impl Engine {
                         event.subject,
                         record.payload,
                         record.json_bytes,
-                        record.dedup,
+                        dedup,
                         record.input_hash
                     ],
                 )?;
