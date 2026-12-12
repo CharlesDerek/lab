@@ -33,6 +33,15 @@ This file is the MRGI working ledger for detachable Codex repo-improvement loops
 
 ## Completed Log
 
+- 2026-12-12: Isolated collector correlation by provenance host (source fallback
+  when hostname is missing), including finding fingerprints and explanations.
+  Split-host authentication, privilege, and egress regressions reproduce the
+  prior false-positive/suppression bug; same-host multisensor correlation and
+  restart/replay remain covered. Added one deadline for journal stdout and
+  process exit, with bounded child cleanup. Verified 47 library, 9 HTTP, and
+  2 producer-contract tests, strict SIEM Clippy, and build on Linux. Historical
+  findings remain intact; new scoped findings may coexist after upgrade.
+
 - 2026-09-24: Added lease-backed local capacity admission to the staging
   publication path. Local commands include a fencing token and lease expiry;
   admission emits a hold when no slots remain; replay keeps the token while a

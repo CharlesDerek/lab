@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    process::{ChildStdout, Command},
+    process::{Child, ChildStdout, Command},
     sync::watch,
 };
 const FIELDS:&str="__CURSOR,__REALTIME_TIMESTAMP,_HOSTNAME,_COMM,_EXE,_PID,_UID,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,PRIORITY,MESSAGE,UNIT";
@@ -225,11 +225,22 @@ pub async fn read_journal(source: &Source, one_cursor: Option<&str>) -> LabResul
             command.arg(format!("--unit={}", source.selector));
         }
     }
-    let mut child = command
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
+    collect_child(child, one_cursor.is_some(), Duration::from_secs(3)).await
+}
+
+// The budget includes process exit after stdout closes. Otherwise a stalled
+// journalctl can block every source and graceful shutdown indefinitely.
+async fn collect_child(
+    mut child: Child,
+    one_record: bool,
+    budget: Duration,
+) -> LabResult<Vec<Value>> {
+    let deadline = tokio::time::Instant::now() + budget;
     let mut reader = BufReader::new(child.stdout.take().ok_or("Journal stdout unavailable")?);
     let read = async {
         let mut rows = Vec::new();
@@ -248,21 +259,27 @@ pub async fn read_journal(source: &Source, one_cursor: Option<&str>) -> LabResul
             let value: Value =
                 serde_json::from_slice(&line).map_err(|_| "Journal JSON was malformed")?;
             rows.push(value);
-            if rows.len() >= MAX_BATCH || one_cursor.is_some() {
+            if rows.len() >= MAX_BATCH || one_record {
                 limited = true;
                 break;
             }
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((rows, limited))
     };
-    let result = tokio::time::timeout(Duration::from_secs(3), read).await;
+    let result = tokio::time::timeout_at(deadline, read).await;
     match result {
         Ok(Ok((rows, true))) => {
-            let _ = child.kill().await;
+            stop_child(&mut child).await;
             Ok(rows)
         }
         Ok(Ok((rows, false))) => {
-            let status = child.wait().await?;
+            let status = match tokio::time::timeout_at(deadline, child.wait()).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    stop_child(&mut child).await;
+                    return Err("Journal process exceeded its read/exit budget".into());
+                }
+            };
             if !status.success() {
                 Err(
                     "journalctl failed; check journal permissions or reset an unavailable cursor"
@@ -273,15 +290,21 @@ pub async fn read_journal(source: &Source, one_cursor: Option<&str>) -> LabResul
             }
         }
         Ok(Err(error)) => {
-            let _ = child.kill().await;
+            stop_child(&mut child).await;
             Err(error)
         }
         Err(_) => {
-            let _ = child.kill().await;
-            Err("Journal read exceeded the 3-second budget".into())
+            stop_child(&mut child).await;
+            Err("Journal process exceeded its read/exit budget".into())
         }
     }
 }
+async fn stop_child(child: &mut Child) {
+    let _ = child.start_kill();
+    // Reap normally, without giving an uninterruptible child an unbounded wait.
+    let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+}
+
 pub async fn run(engine: Arc<Mutex<Engine>>, mut shutdown: watch::Receiver<bool>) {
     let mut interval = tokio::time::interval(Duration::from_secs(3));
     loop {
@@ -346,6 +369,52 @@ mod tests {
     fn record(message: &str, exe: &str) -> Value {
         serde_json::json!({"__CURSOR":"s=fixture;i=1","__REALTIME_TIMESTAMP":"1800000000000000","MESSAGE":message,"_EXE":exe,"_COMM":"sshd","_UID":"0","_PID":"50","PRIORITY":"6","_HOSTNAME":"fixture-host","_SYSTEMD_UNIT":"ssh.service"})
     }
+    #[cfg(unix)]
+    fn fixture_child(script: &str) -> Child {
+        Command::new("/bin/sh")
+            .args(["-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_stdout_cannot_escape_the_process_deadline() {
+        let child = fixture_child("exec 1>&-; exec sleep 30");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_child(child, false, Duration::from_millis(50)),
+        )
+        .await;
+        let error = result
+            .expect("process wait must share the read deadline")
+            .unwrap_err();
+        assert!(error.to_string().contains("budget"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_journal_reads_reap_children_and_preserve_exit_errors() {
+        let child = fixture_child("printf '%s\\n' '{\"fixture\":1}'; exec sleep 30");
+        let rows = tokio::time::timeout(
+            Duration::from_secs(2),
+            collect_child(child, true, Duration::from_millis(500)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rows, vec![serde_json::json!({"fixture":1})]);
+        let child = fixture_child("exit 1");
+        assert!(collect_child(child, false, Duration::from_secs(1))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("journalctl failed"));
+    }
+
     #[test]
     fn trusted_ssh_denials_preserve_facts_without_storing_the_message() {
         let input = normalize(

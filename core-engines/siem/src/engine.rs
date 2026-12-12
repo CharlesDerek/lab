@@ -405,10 +405,26 @@ impl Engine {
         let mut candidates: HashMap<String, Candidate> = HashMap::new();
         let enabled = self.enabled_rules()?;
         let events = self.events()?;
-        let mut subjects: HashMap<u32, History> = HashMap::new();
+        type Identity<'a> = (u32, Option<(&'a str, &'a str)>);
+        let mut subjects: HashMap<Identity<'_>, History> = HashMap::new();
         for current in &events {
             let event = &current.event;
-            let history = subjects.entry(event.subject).or_default();
+            // A local username/UID is not a global identity. Collector provenance
+            // scopes temporal correlation to its host; facts without provenance
+            // retain the explicitly source-independent API/demo namespace.
+            let scope = current.context.as_ref().map(|context| {
+                // Missing host provenance is scoped to the collector source;
+                // it cannot establish a shared identity across collectors.
+                (
+                    context.host.as_str(),
+                    if context.host.is_empty() {
+                        current.source_label.as_str()
+                    } else {
+                        ""
+                    },
+                )
+            });
+            let history = subjects.entry((event.subject, scope)).or_default();
             history
                 .denied
                 .retain(|prior| event.time_ms.saturating_sub(prior.event.time_ms) <= 120_000);
@@ -475,6 +491,13 @@ impl Engine {
                 } else {
                     hash(format!("{}:{}:{group}", rule.id, event.subject).as_bytes())
                 };
+                // Keep historical API/demo fingerprints stable. A provenance
+                // host receives its own namespace, including an empty hostname;
+                // it must never alias an unprovenanced API identity.
+                let fingerprint = match scope {
+                    Some(scope) => hash(serde_json::to_vec(&(fingerprint, scope))?.as_slice()),
+                    None => fingerprint,
+                };
                 candidates
                     .entry(fingerprint.clone())
                     .or_insert_with(|| Candidate {
@@ -495,7 +518,17 @@ impl Engine {
             let rule = &RULES[candidate.rule];
             let current = &candidate.current;
             let evidence = &candidate.evidence;
-            let explanation = format!("{} Matched {} retained fact(s) for {}. This is a deterministic signal; investigate context before attributing intent.",rule.description,evidence.len(),current.subject_label);
+            let identity = match &current.context {
+                Some(context) if !context.host.is_empty() => {
+                    format!("{} on {}", current.subject_label, context.host)
+                }
+                Some(_) => format!(
+                    "{} from {} (host unavailable)",
+                    current.subject_label, current.source_label
+                ),
+                None => current.subject_label.clone(),
+            };
+            let explanation = format!("{} Matched {} retained fact(s) for {}. This is a deterministic signal; investigate context before attributing intent.",rule.description,evidence.len(),identity);
             let changed = self.connection.execute("INSERT OR IGNORE INTO findings(fingerprint,rule,title,severity,subject,time_ms,explanation,evidence) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![candidate.fingerprint,rule.id,rule.title,rule.severity,current.subject_label,current.event.time_ms,explanation,serde_json::to_string(evidence)?])?;
             if changed > 0 {
                 self.sync_case(
@@ -941,6 +974,122 @@ mod tests {
         lab.detect().unwrap();
         assert_eq!(lab.findings().unwrap().len(), 3);
     }
+    fn host_event(serial: u64, host: Option<&str>, kind: Kind, outcome: Outcome) -> InputEvent {
+        InputEvent {
+            time_ms: NOW - 1000 + serial,
+            source: "fixture-sensor".into(),
+            subject: "uid-0".into(),
+            object: "fixture-service".into(),
+            kind,
+            outcome,
+            severity: 4,
+            bytes: 20 * 1024 * 1024,
+            trace: 42,
+            idempotency_key: format!("host-event-{serial}"),
+            context: host.map(|host| EventContext {
+                host: host.into(),
+                program: "fixture".into(),
+                pid: Some(50),
+                uid: Some(0),
+                summary: "Synthetic correlation fixture".into(),
+                journal_cursor: format!("fixture-{serial}"),
+            }),
+        }
+    }
+
+    #[test]
+    fn authentication_bursts_do_not_combine_hosts_or_api_identity() {
+        let mut lab = Engine::memory().unwrap();
+        let inputs = (0..12)
+            .map(|i| {
+                let host = match i % 3 {
+                    0 => Some("host-a"),
+                    1 => Some("host-b"),
+                    _ => None,
+                };
+                host_event(i, host, Kind::Authentication, Outcome::Deny)
+            })
+            .collect::<Vec<_>>();
+        lab.ingest(&inputs, NOW).unwrap();
+        assert!(lab.findings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn host_scoped_authentication_findings_are_independent_and_restart_stable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hosts.db");
+        let mut lab = Engine::open(&path).unwrap();
+        let inputs = (0..24)
+            .map(|i| {
+                let host = match i % 3 {
+                    0 => Some("host-a"),
+                    1 => Some("host-b"),
+                    _ => None,
+                };
+                host_event(i, host, Kind::Authentication, Outcome::Deny)
+            })
+            .collect::<Vec<_>>();
+        lab.ingest(&inputs, NOW).unwrap();
+        let findings = lab.findings().unwrap();
+        assert_eq!(findings.len(), 3);
+        for finding in &findings {
+            let host = finding.evidence[0]
+                .context
+                .as_ref()
+                .map(|c| c.host.as_str());
+            assert!(finding
+                .evidence
+                .iter()
+                .all(|e| e.context.as_ref().map(|c| c.host.as_str()) == host));
+        }
+        lab.flush(NOW).unwrap();
+        drop(lab);
+        let mut lab = Engine::open(&path).unwrap();
+        assert_eq!(lab.ingest(&inputs, NOW).unwrap(), 0);
+        assert_eq!(lab.findings().unwrap().len(), 3);
+        assert_eq!(lab.cases().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn missing_host_provenance_does_not_join_different_collectors() {
+        let mut lab = Engine::memory().unwrap();
+        let auth = host_event(0, Some(""), Kind::Authentication, Outcome::Allow);
+        let mut process = host_event(1, Some(""), Kind::Process, Outcome::Allow);
+        process.source = "other-collector".into();
+        lab.ingest(&[auth, process], NOW).unwrap();
+        assert!(lab.findings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn privilege_and_egress_sequences_require_the_same_provenance_host() {
+        for (first, second) in [
+            (Kind::Authentication, Kind::Process),
+            (Kind::Process, Kind::Network),
+        ] {
+            for second_host in [Some("host-b"), None] {
+                let mut lab = Engine::memory().unwrap();
+                lab.ingest(
+                    &[
+                        host_event(0, Some("host-a"), first, Outcome::Allow),
+                        host_event(1, second_host, second, Outcome::Allow),
+                    ],
+                    NOW,
+                )
+                .unwrap();
+                assert!(lab.findings().unwrap().is_empty());
+            }
+            let mut lab = Engine::memory().unwrap();
+            let mut second = host_event(1, Some("host-a"), second, Outcome::Allow);
+            second.source = "other-sensor".into();
+            lab.ingest(
+                &[host_event(0, Some("host-a"), first, Outcome::Allow), second],
+                NOW,
+            )
+            .unwrap();
+            assert_eq!(lab.findings().unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn source_and_key_pairs_cannot_alias_through_colons() {
         let mut lab = Engine::memory().unwrap();

@@ -188,6 +188,26 @@ This is a working **local capability gateway**, not an OAuth server or a host sa
 
 The security ledger is intentionally finite: 32 identities, 128 tasks, 256 grants, 512 recent access decisions and 64 notebook entries. Task and grant admission stops at their limits; this build does not silently delete authority history to admit more work. Export before starting another lab ledger. The console shows the latest 100 decisions and 12 per investigation; canonical decision retention is larger.
 
+### Correlation identity boundaries
+
+Collector facts correlate by subject **and provenance host**. A UID or username
+on one machine cannot complete an authentication burst, privilege sequence, or
+egress chain on another. Findings and case evidence retain the same boundary;
+the explanation names the host. If collector provenance lacks a hostname, its
+source ID supplies the isolation boundary. Multiple sensors with the same
+nonempty host can still contribute to one sequence.
+
+API and synthetic facts without collector provenance retain their existing
+shared subject namespace and never join collector facts. A hostname is a
+correlation label, not cryptographic device identity. Previously retained
+findings and case evidence are preserved on upgrade; reevaluation may create
+new host-scoped findings alongside historical findings from the older rule.
+
+Journal subprocesses share a three-second budget across output reading and
+process exit. Timeout/error/row-limit paths kill and reap the child with a
+separate one-second cleanup limit, preventing a child that closed stdout from
+stalling collection indefinitely.
+
 ## Rolling memory, with an explicit budget
 
 ![Rolling retention portal showing the RAM window, compressed archive, allocation controls and inspectable archive blocks](docs/assets/siem-retention.png)
