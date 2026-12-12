@@ -109,6 +109,17 @@ impl Engine {
                         .ok_or("Invalid legacy replay identity")?;
                     format!("{source}\x1f{key}")
                 };
+                // Replay identities expire with the hot query window. A newer
+                // accepted generation can coexist with an older archive record;
+                // newest-first restoration must retain the newer generation.
+                let restored_identity: bool = self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM temp.events WHERE dedup=?1)",
+                    [&dedup],
+                    |r| r.get(0),
+                )?;
+                if restored_identity {
+                    continue;
+                }
                 self.connection.execute(
                     "INSERT INTO temp.events VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![

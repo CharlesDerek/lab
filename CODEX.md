@@ -33,6 +33,14 @@ This file is the MRGI working ledger for detachable Codex repo-improvement loops
 
 ## Completed Log
 
+- 2026-12-12: Fixed ledger startup after a replay identity expires from the hot
+  query window and is legitimately reused while its older archive remains.
+  Newest-first restoration now retains the newest accepted identity generation
+  without altering historical archives. The public-API retention/reuse/reopen
+  regression failed with a UNIQUE constraint before the fix. Validation:
+  `cargo test --locked -p athernex-siem --all-targets` (59 tests), formatting,
+  strict Clippy, and build.
+
 - 2026-12-12: Isolated collector correlation by provenance host (source fallback
   when hostname is missing), including finding fingerprints and explanations.
   Split-host authentication, privilege, and egress regressions reproduce the

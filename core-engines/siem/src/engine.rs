@@ -1233,6 +1233,38 @@ mod tests {
     }
 
     #[test]
+    fn restart_preserves_newest_identity_after_query_retention_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("replay.sqlite3");
+        let mut lab = Engine::open(&path).unwrap();
+        let original = lab.normal_event(90000, NOW - 86_400_000, 1);
+        lab.ingest(std::slice::from_ref(&original), NOW).unwrap();
+        lab.flush(NOW).unwrap();
+        // Query retention follows event time; the archive follows observation
+        // time, so the old archive still exists after the hot identity expires.
+        lab.configure_retention(1, 1024, 5, NOW + 1).unwrap();
+        assert!(lab.events().unwrap().is_empty());
+        assert_eq!(lab.retention().unwrap().archived_events, 1);
+        let mut replacement = original;
+        replacement.time_ms = NOW + 1;
+        replacement.bytes += 1;
+        assert_eq!(
+            lab.ingest(std::slice::from_ref(&replacement), NOW + 1)
+                .unwrap(),
+            1
+        );
+        lab.flush(NOW + 1).unwrap();
+        let newest_id = lab.events().unwrap()[0].event.id;
+        drop(lab);
+        let mut reopened = Engine::open(&path).unwrap();
+        let events = reopened.events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event.id, newest_id);
+        assert_eq!(events[0].event.bytes, replacement.bytes);
+        assert_eq!(reopened.ingest(&[replacement], NOW + 1).unwrap(), 0);
+    }
+
+    #[test]
     fn bounded_event_rotation_preserves_finding_evidence() {
         let mut lab = Engine::memory().unwrap();
         lab.scenario("chain", NOW).unwrap();
